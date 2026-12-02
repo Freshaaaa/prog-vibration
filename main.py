@@ -1,26 +1,3 @@
-"""Vibration trend classification and onset estimation (stdlib only).
-
-Rule-based signal processing, no dependencies, deterministic:
-- split active vs floor (inactive) readings by the largest gap in log10
-  values below the median (fallback: median/3);
-- insufficient-data rules A/B on the active set (count < 15, or active
-  span < 14 days) take precedence regardless of shape;
-- robust smoothed baseline (rolling median over 7 active readings),
-  early baseline B0 and a departure threshold from the early MAD;
-- scan for the first confirmed departure (sustained post-onset
-  elevation, or a spike pattern with recovery);
-- spike_recovery vs step_stable vs sustained_rise by the late vs
-  mid-post-onset level; rule C for a tail-only departure; else no_change.
-- fallback change-point scan (dev-4 fix): if the threshold scan finds
-  nothing, compare a 7-reading post median against the preceding
-  15-reading pre median; a genuine small step jumps >15% and >3*pre-MAD
-  and stays up, while drift/noise in no_change series does not.
-- spike recovery (dev-7 fix): the post level counts as recovered when it
-  is near the old baseline OR has fallen far below the excursion peak,
-  so a spike whose recovered level sits above 1.45x the early baseline
-  (after a long inactive gap) is still recognised as a spike, while a
-  step that stays up at its plateau level is not.
-"""
 import json
 import math
 import os
@@ -32,7 +9,6 @@ def med(xs):
 
 
 def classify(ts, vs):
-    # ---- active vs floor (inactive) readings ----
     logs = sorted(math.log10(v) for v in vs)
     mlog = math.log10(med(vs))
     n = len(logs)
@@ -47,10 +23,8 @@ def classify(ts, vs):
     ta = [t for t, v in zip(ts, vs) if v > thr]
     va = [v for v in vs if v > thr]
     na = len(ta)
-    # ---- rules A / B ----
     if na < 15 or ta[-1] - ta[0] < 14.0:
         return "insufficient_data", None
-    # ---- smoothed baseline: rolling median, 4 back + self + 2 ahead ----
     s = [med(va[max(0, i - 4):i + 3]) for i in range(na)]
     span = ta[-1] - ta[0]
     early = [s[i] for i in range(na) if ta[i] - ta[0] <= 0.15 * span]
@@ -61,7 +35,6 @@ def classify(ts, vs):
     dep = b0 + max(0.12 * b0, 2.5 * mad)
 
     def spike_from(i):
-        """Elevated run starting near i, then recovery. Onset or None."""
         j = i
         while j < na and s[j] <= b0 * 1.3:
             j += 1
@@ -73,10 +46,6 @@ def classify(ts, vs):
             k += 1
         if k - j < 4 or ta[k - 1] - ta[j] < 2.0 or peak <= b0 * 1.5:
             return None
-        # Recovered if the post level is near the old baseline, or if it
-        # has fallen far below the excursion peak: a step stays up at its
-        # plateau level, a spike drops back (its recovered level may still
-        # sit above 1.45x the early baseline after a long inactive gap).
         after = s[k:]
         rec = med(after) if len(after) >= 3 else med(s[-6:])
         if rec < b0 * 1.45 or rec < peak * 0.8:
@@ -84,7 +53,6 @@ def classify(ts, vs):
         return None
 
     def shape(i):
-        """step_stable vs sustained_rise for a confirmed departure at i."""
         mid = s[i + (na - i) // 3: i + 2 * (na - i) // 3] or s[i:]
         late = [s[k] for k in range(na)
                 if ta[k] >= ta[-1] - 0.15 * span] or s[-6:]
@@ -92,7 +60,6 @@ def classify(ts, vs):
             return "sustained_rise", round(ta[i], 4)
         return "step_stable", round(ta[i], 4)
 
-    # ---- scan for the first confirmed departure ----
     for i in range(na):
         if s[i] <= dep:
             continue
@@ -105,7 +72,6 @@ def classify(ts, vs):
             return "spike_recovery", round(onset, 4)
         if med(s[i:i + 15]) > dep:
             return shape(i)
-    # ---- rule C: clear upward departure only at the very end ----
     tail = na - 1
     while tail >= 0 and s[tail] > dep:
         tail -= 1
@@ -116,12 +82,6 @@ def classify(ts, vs):
             earlier_hi = pre[min(len(pre) - 1, int(0.9 * len(pre)))]
             if med(s[tail + 1:]) > 1.2 * earlier_hi:
                 return "insufficient_data", None
-    # ---- fallback: change-point scan for small steps the threshold
-    # scan missed (a step just under dep: the early MAD was inflated by
-    # a brief restart transient). Compares a 7-reading post median with
-    # the preceding 15-reading pre median; a genuine step jumps >15% and
-    # >3*pre-MAD and stays up, while drift/noise in no_change series
-    # does not. Same pre/post confirmation gates as the main scan.
     for m in range(na):
         if m < 6 or ta[m - 1] - ta[0] < 10.0:
             continue
